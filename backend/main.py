@@ -18,6 +18,9 @@ load_dotenv()
 # Recommended decision model (stable, good for structured JSON)
 MODEL_NAME = "gpt-4.1-mini"
 
+# Stronger model for initial routing assistant (better reasoning and Hebrew handling)
+INITIAL_LLM_MODEL_NAME = "gpt-4.1"
+
 client = OpenAI(api_key=os.getenv("OPENAI_API_KEY"))
 
 # -------------------------------
@@ -119,7 +122,7 @@ URGENCY_WORDS_HE = ["מיד", "מיידית", "דחוף", "מייד", "מייד�
                     "כדי למנוע", "יעוכב", "המשלוח יעוכב", "החשבון ייחסם", "אחרת יינקטו", "צעדים"]
 PAYMENT_WORDS_HE = ["תשלום", "חוב", "להסדיר", "לתשלום", "קנס", "חיוב", "ש\"ח",
                     "עמלה", "סכום", "לחיוב", "charge", "fee"]
-INFORMAL_GREETINGS_HE = ["היי גבר", "אחי", "מה נשמע", "חבר", "יא אחי", "מה קורה"]
+INFORMAL_GREETINGS_HE = ["היי גבר", "אחי", "מה נשמע", "חבר", "אחי", "מה קורה"]
 COMPANY_INDICATORS_HE = ["חברה", "שירות", "משלוח", "בנק", "עיריה", "מוסד", "רשות"]
 
 URL_REGEX = re.compile(r'https?://[^\s]+', re.IGNORECASE)
@@ -279,6 +282,7 @@ def classify_from_signals(signals: List[Signal]):
             "No clear phishing indicators were detected.",
             "The message looks safe. Avoid clicking unknown links anyway.",
             [],
+            0,  # severity_score
         )
 
     # Calculate total severity score
@@ -301,6 +305,7 @@ def classify_from_signals(signals: List[Signal]):
             "This is a classic phishing pattern.",
             "⛔ DO NOT click the link. DO NOT make any payment. Delete this message immediately.",
             [],
+            severity_score,
         )
 
     # NEW THRESHOLDS:
@@ -315,6 +320,7 @@ def classify_from_signals(signals: List[Signal]):
             "Multiple strong phishing indicators detected with high severity.",
             "Do NOT click any links. Do NOT provide any information. Delete the message.",
             [],
+            severity_score,
         )
 
     elif 3 <= severity_score <= 6:
@@ -327,6 +333,7 @@ def classify_from_signals(signals: List[Signal]):
                 "Have you recently used this service or company?",
                 "Were you expecting this message?",
             ],
+            severity_score,
         )
 
     else:  # severity_score 1-2
@@ -336,7 +343,120 @@ def classify_from_signals(signals: List[Signal]):
             "Minor indicators detected, but nothing alarming.",
             "The message appears mostly safe, but always be cautious with links.",
             [],
+            severity_score,
         )
+
+# -------------------------------
+# LLM Routing Assistant
+# -------------------------------
+
+def llm_assist_initial_routing(sms_text: str, signals: List[Signal], language: str = "he") -> dict:
+    """
+    LLM-based routing assistant that helps decide the initial classification path.
+
+    Args:
+        sms_text: The sanitized SMS message
+        signals: List of heuristic signals detected
+        language: Language code (default "he" for Hebrew)
+
+    Returns:
+        dict with:
+            - suggested_label: "green" | "orange" | "red"
+            - confidence: float between 0 and 1
+            - rationale: short explanation
+    """
+
+    # Build system prompt
+    system_prompt = (
+        "You are an expert SMS phishing classifier.\n\n"
+
+        "You will receive:\n"
+        "- Full SMS text (usually in Hebrew)\n"
+        "- List of heuristic signals detected by the rule engine (code + severity + description)\n\n"
+
+        "IMPORTANT: Many messages will be in Hebrew. You must correctly interpret Hebrew text, "
+        "slang, and business language.\n\n"
+
+        "Your task:\n"
+        "Decide if the SMS is likely:\n"
+        "- green  = legitimate / low risk\n"
+        "- orange = suspicious / unclear, needs more information\n"
+        "- red    = very likely phishing / fraud attempt\n\n"
+
+        "Be STRICT when you see:\n"
+        "- Informal or slang greeting that does not match an official organization\n"
+        "- Payment / fee / fine / credit card details requests\n"
+        "- External or shortened links\n"
+        "- Urgency or threat language\n"
+        "- Identity mismatch (no name where a service would usually use the customer's name)\n\n"
+
+        "You should take the existing signals seriously but you are allowed to override them "
+        "if the overall message clearly suggests the opposite.\n\n"
+
+        "CRITICAL: You MUST output a single, machine-friendly JSON object with these exact fields:\n"
+        "{\n"
+        '  "suggested_label": "green" | "orange" | "red",\n'
+        '  "confidence": <number between 0 and 1>,\n'
+        '  "rationale": "<short explanation>"\n'
+        "}\n\n"
+
+        "The answer must be VALID JSON ONLY, no additional text before or after."
+    )
+
+    # Build signals summary for user message
+    signals_summary = [
+        {
+            "code": s.code,
+            "severity": s.severity,
+            "description": s.description
+        }
+        for s in signals
+    ]
+
+    # Build user message (question in Hebrew)
+    user_message = (
+        "האם ההודעה הבאה נראית כמו ניסיון פישינג או הודעה לגיטימית?\n\n"
+        f"**תוכן ההודעה:**\n{sms_text}\n\n"
+        f"**אותות חשד שזוהו:**\n{json.dumps(signals_summary, ensure_ascii=False, indent=2)}"
+    )
+
+    try:
+        completion = client.chat.completions.create(
+            model=INITIAL_LLM_MODEL_NAME,
+            temperature=0.2,
+            messages=[
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_message},
+            ],
+        )
+
+        content = completion.choices[0].message.content
+        result = json.loads(content)
+
+        # Validate and extract fields with defaults
+        suggested_label = result.get("suggested_label", "orange")
+        if suggested_label not in ["green", "orange", "red"]:
+            suggested_label = "orange"
+
+        confidence = result.get("confidence", 0.5)
+        if not isinstance(confidence, (int, float)) or confidence < 0 or confidence > 1:
+            confidence = 0.5
+
+        rationale = result.get("rationale", "LLM analysis completed")
+
+        return {
+            "suggested_label": suggested_label,
+            "confidence": float(confidence),
+            "rationale": str(rationale)
+        }
+
+    except Exception as e:
+        # On error, default to orange with low confidence
+        return {
+            "suggested_label": "orange",
+            "confidence": 0.5,
+            "rationale": f"LLM routing error: {str(e)}"
+        }
 
 # -------------------------------
 # LLM Decision Function (for orange cases)
@@ -422,8 +542,123 @@ def analyze_sms(req: AnalyzeRequest):
     # Normalize the raw SMS text
     normalized_message = sanitize_message(req.message)
 
+    # Detect heuristic signals
     signals = detect_signals(normalized_message)
-    label, score, explanation, recommendation, follow_up_questions = classify_from_signals(signals)
+
+    # Get heuristic classification with severity score
+    heuristic_label, heuristic_score, explanation, recommendation, follow_up_questions, severity_score = classify_from_signals(signals)
+
+    # Decide whether to call LLM routing assistant
+    # Skip LLM for very clear cases to save cost and latency
+    llm_result = None
+    should_call_llm = False
+
+    if severity_score <= 2:
+        # Very low risk - skip LLM, keep green
+        should_call_llm = False
+    elif severity_score >= 9:
+        # Very high risk - skip LLM, keep red
+        should_call_llm = False
+    else:
+        # Mid-range (3-8) - ambiguous, call LLM
+        should_call_llm = True
+
+    # Call LLM routing assistant if needed
+    if should_call_llm and signals:
+        llm_result = llm_assist_initial_routing(
+            sms_text=normalized_message,
+            signals=signals,
+            language=req.language
+        )
+
+    # Merge heuristic and LLM results
+    final_label = heuristic_label
+    final_score = heuristic_score
+    final_explanation = explanation
+    final_recommendation = recommendation
+    final_follow_up_questions = follow_up_questions
+
+    if llm_result:
+        # Apply merging strategy based on LLM confidence
+        llm_confidence = llm_result["confidence"]
+        llm_label = llm_result["suggested_label"]
+
+        if llm_confidence < 0.6:
+            # Low LLM confidence - prefer heuristic, but apply safety checks
+            signal_codes = [s.code for s in signals]
+            has_payment = "payment_request" in signal_codes
+            has_link = any(code in signal_codes for code in ["shortened_link", "suspicious_link", "external_link"])
+
+            if heuristic_label == "green" and has_payment and has_link:
+                # Upgrade to orange at minimum for safety
+                final_label = "orange"
+                final_score = 0.55
+                final_explanation = "Several risk factors detected. LLM-assisted analysis suggests caution."
+                final_recommendation = "Let's verify a few details before deciding."
+                final_follow_up_questions = [
+                    "Have you recently used this service or company?",
+                    "Were you expecting this message?",
+                ]
+            else:
+                # Keep heuristic result
+                final_label = heuristic_label
+
+        elif llm_confidence >= 0.8:
+            # High LLM confidence - allow LLM to override
+            if llm_label == "red":
+                # LLM strongly suggests red - override to red
+                final_label = "red"
+                final_score = max(0.85, llm_confidence)
+                final_explanation = f"LLM-assisted analysis detected high phishing risk. {llm_result['rationale']}"
+                final_recommendation = "Do NOT click any links. Do NOT provide any information. Delete the message."
+                final_follow_up_questions = []
+
+            elif llm_label == "green" and heuristic_label in ["orange"]:
+                # LLM strongly suggests green, heuristic was borderline
+                # Check for hard rules before allowing green
+                signal_codes = [s.code for s in signals]
+                has_hard_rule = any(code in signal_codes for code in ["semantic_danger_pattern", "known_phishing_style_match"])
+
+                if not has_hard_rule:
+                    final_label = "green"
+                    final_score = 0.3
+                    final_explanation = f"LLM-assisted analysis suggests message is legitimate. {llm_result['rationale']}"
+                    final_recommendation = "Message appears safe, but always exercise caution with links."
+                    final_follow_up_questions = []
+
+            elif llm_label == "orange":
+                # LLM suggests orange - use interactive follow-up
+                final_label = "orange"
+                final_score = 0.65
+                final_explanation = f"LLM-assisted analysis indicates uncertainty. {llm_result['rationale']}"
+                final_recommendation = "Let's verify a few details before deciding."
+                final_follow_up_questions = [
+                    "Have you recently used this service or company?",
+                    "Were you expecting this message?",
+                ]
+
+        else:
+            # Medium LLM confidence (0.6-0.8) - blend results
+            if llm_label == "red" and heuristic_label != "red":
+                # LLM leans red - upgrade to orange at minimum
+                final_label = "orange"
+                final_score = 0.70
+                final_explanation = f"LLM-assisted analysis detected potential risks. {llm_result['rationale']}"
+                final_recommendation = "Let's verify a few details before deciding."
+                final_follow_up_questions = [
+                    "Have you recently used this service or company?",
+                    "Were you expecting this message?",
+                ]
+            elif llm_label == "orange":
+                # LLM suggests orange - prefer interactive path
+                final_label = "orange"
+                final_score = 0.65
+                final_explanation = f"LLM-assisted analysis indicates uncertainty. {llm_result['rationale']}"
+                final_recommendation = "Let's verify a few details before deciding."
+                final_follow_up_questions = [
+                    "Have you recently used this service or company?",
+                    "Were you expecting this message?",
+                ]
 
     session_id = str(uuid.uuid4())
 
@@ -435,12 +670,12 @@ def analyze_sms(req: AnalyzeRequest):
     }
 
     return AnalyzeResponse(
-        label=label,
-        score=score,
+        label=final_label,
+        score=final_score,
         signals=signals,
-        explanation=explanation,
-        recommendation=recommendation,
-        follow_up_questions=follow_up_questions,
+        explanation=final_explanation,
+        recommendation=final_recommendation,
+        follow_up_questions=final_follow_up_questions,
         session_id=session_id,
     )
 
